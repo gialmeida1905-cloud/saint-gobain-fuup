@@ -1,0 +1,481 @@
+# FUP Copiloto – Next.js + Outlook + Excel Online (Microsoft Graph)
+
+Projeto **pronto para deploy no Vercel via Git**. Backend em **serverless functions** (Next.js API) que:
+
+1. Lê e-mails do **Outlook** com assunto `FUP PEDIDO` (Microsoft Graph – app only).
+2. Faz o **parse** dos dados (Pedido, Fornecedor, Data Entrega, Observação).
+3. **Anexa** os registros em uma **Tabela** dentro de um arquivo **Excel Online** (OneDrive/SharePoint) via Microsoft Graph.
+4. O frontend exibe **dashboard + tabela** e permite **forçar um sync**.
+
+> **Permissões Azure AD (Application permissions – app only)**: `Mail.Read`, `Files.ReadWrite.All` (ou `Sites.ReadWrite.All` se o Excel estiver em SharePoint). É necessário **admin consent**.
+
+---
+
+## Estrutura de pastas
+
+```
+/ (raiz)
+├─ package.json
+├─ next.config.mjs
+├─ .env.example
+├─ README.md
+├─ /lib
+│  ├─ graph.js
+│  └─ parse.js
+├─ /pages
+│  ├─ index.jsx
+│  └─ /api
+│     ├─ sync.js     (lê e-mails e grava no Excel)
+│     └─ data.js     (lê a Tabela do Excel e devolve pro frontend)
+├─ /public
+│  └─ favicon.ico
+└─ /styles
+   └─ globals.css
+```
+
+---
+
+## 1) `package.json`
+
+```json
+{
+  "name": "fup-copiloto",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "next": "14.2.4",
+    "react": "18.2.0",
+    "react-dom": "18.2.0"
+  }
+}
+```
+
+---
+
+## 2) `next.config.mjs`
+
+```js
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  reactStrictMode: true,
+};
+export default nextConfig;
+```
+
+---
+
+## 3) `.env.example`
+
+Copie para `.env.local` no Vercel (Project → Settings → Environment Variables) **e também localmente**.
+
+```bash
+# Azure AD app (application credentials)
+TENANT_ID="xxxx-tenant-guid"
+CLIENT_ID="xxxx-client-guid"
+CLIENT_SECRET="xxxxxxxxxxxxxxxx"
+
+# Mailbox a ser lida (user id/email id). Para app-only, use o userId/Guid da caixa ou o recurso /users/{email}
+GRAPH_USER="email@empresa.com"  
+# Ex.: GRAPH_USER="compras@empresa.com" ou o GUID do usuário
+
+# Excel alvo: IDs do Drive e do Item (arquivo .xlsx)
+# Você pode obter via Graph Explorer; se o Excel estiver no OneDrive do usuário, use /me/drive; em SharePoint, use /sites/{siteId}/drive
+EXCEL_DRIVE_ID="drive-guid"
+EXCEL_ITEM_ID="item-guid-do-arquivo-xlsx"
+
+# Nome da planilha e da Tabela dentro do Excel
+EXCEL_WORKSHEET="FUP"        # aba/worksheet
+EXCEL_TABLE="TabelaFUP"      # crie uma Tabela nomeada nesta aba
+
+# Filtro do assunto
+FUP_SUBJECT_PREFIX="FUP PEDIDO"
+```
+
+> **Importante**: No arquivo Excel Online, crie uma **Tabela** (Inserir → Tabela) na aba definida, com **colunas exatamente**: `Pedido`, `Fornecedor`, `DataEntrega`, `Observacao`, `OrigemEmail`, `RecebidoEm`. Dê o nome `TabelaFUP` (ou o nome que pôs em `EXCEL_TABLE`).
+
+---
+
+## 4) `/lib/graph.js` – Autenticação + chamadas Microsoft Graph
+
+```js
+// /lib/graph.js
+const tokenCache = { token: null, exp: 0 };
+
+async function getAppToken() {
+  const now = Math.floor(Date.now() / 1000);
+  if (tokenCache.token && tokenCache.exp - 60 > now) return tokenCache.token;
+
+  const params = new URLSearchParams();
+  params.append("client_id", process.env.CLIENT_ID);
+  params.append("client_secret", process.env.CLIENT_SECRET);
+  params.append("scope", "https://graph.microsoft.com/.default");
+  params.append("grant_type", "client_credentials");
+
+  const res = await fetch(`https://login.microsoftonline.com/${process.env.TENANT_ID}/oauth2/v2.0/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: params
+  });
+
+  if (!res.ok) throw new Error("Falha ao obter token do Azure AD");
+  const data = await res.json();
+  tokenCache.token = data.access_token;
+  tokenCache.exp = now + data.expires_in;
+  return tokenCache.token;
+}
+
+export async function graphGet(path) {
+  const token = await getAppToken();
+  const res = await fetch(`https://graph.microsoft.com/v1.0${path}`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Graph GET ${path} -> ${res.status}: ${text}`);
+  }
+  return res.json();
+}
+
+export async function graphPost(path, body) {
+  const token = await getAppToken();
+  const res = await fetch(`https://graph.microsoft.com/v1.0${path}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Graph POST ${path} -> ${res.status}: ${text}`);
+  }
+  return res.json();
+}
+
+export async function graphPatch(path, body) {
+  const token = await getAppToken();
+  const res = await fetch(`https://graph.microsoft.com/v1.0${path}`, {
+    method: "PATCH",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Graph PATCH ${path} -> ${res.status}: ${text}`);
+  }
+  return res.json();
+}
+```
+
+---
+
+## 5) `/lib/parse.js` – Regex para extrair campos do e-mail
+
+```js
+// /lib/parse.js
+// Espera corpo do e-mail em texto/HTML contendo linhas como:
+// Pedido: 45001234
+// Fornecedor: ACME Ltda
+// Entrega: 20/08/2025
+// Observacao: material em produção; confirmar embarque
+
+function clean(text = "") {
+  return (text || "")
+    .replace(/<br\s*\/?\>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function parseEmail(subject, bodyHtmlOrText) {
+  const body = clean(bodyHtmlOrText);
+
+  const pedido = (body.match(/Pedido\s*:\s*(\d{6,})/i) || [])[1] || "";
+  const fornecedor = (body.match(/Fornecedor\s*:\s*([^\n]+)/i) || [])[1] || "";
+  const entrega = (body.match(/Entrega\s*:\s*(\d{2}\/\d{2}\/\d{4})/i) || [])[1] || "";
+  const observacao = (body.match(/Observa(?:c|ç)ao\s*:\s*([^\n]+)/i) || [])[1] || "";
+
+  return { pedido, fornecedor, entrega, observacao };
+}
+```
+
+---
+
+## 6) `/pages/api/sync.js` – Lê e-mails e grava no Excel (Tabela)
+
+```js
+// /pages/api/sync.js
+import { graphGet, graphPost } from "@/lib/graph";
+import { parseEmail } from "@/lib/parse";
+
+export default async function handler(req, res) {
+  try {
+    const subjectPrefix = process.env.FUP_SUBJECT_PREFIX || "FUP PEDIDO";
+
+    // 1) Ler últimos e-mails da mailbox definida
+    // Filtra por assunto que começa com FUP PEDIDO
+    const messages = await graphGet(`/users/${encodeURIComponent(process.env.GRAPH_USER)}/mailFolders/Inbox/messages?$search=\"${subjectPrefix}\"&$top=25`);
+
+    // Obs: $search requer header ConsistencyLevel=eventual e indexação; como alternativa:
+    // const messages = await graphGet(`/users/${encodeURIComponent(process.env.GRAPH_USER)}/messages?$top=50&$select=subject,receivedDateTime,bodyPreview,body,from`)
+
+    const rows = [];
+
+    for (const m of (messages.value || [])) {
+      const subject = m.subject || "";
+      if (!subject.toUpperCase().includes(subjectPrefix)) continue;
+
+      // Garantir que temos o corpo completo
+      let full;
+      try {
+        full = await graphGet(`/users/${encodeURIComponent(process.env.GRAPH_USER)}/messages/${m.id}`);
+      } catch (_) {
+        full = m;
+      }
+
+      const html = full.body?.content || full.bodyPreview || "";
+      const { pedido, fornecedor, entrega, observacao } = parseEmail(subject, html);
+
+      if (!pedido && !fornecedor && !entrega) continue; // ignora se não conseguiu extrair nada
+
+      rows.push([
+        pedido,
+        fornecedor,
+        entrega,
+        observacao,
+        full.from?.emailAddress?.address || "",
+        full.receivedDateTime || ""
+      ]);
+    }
+
+    if (rows.length === 0) return res.status(200).json({ ok: true, added: 0 });
+
+    // 2) Append na Tabela do Excel
+    // Caminho: /drives/{driveId}/items/{itemId}/workbook/tables/{tableName}/rows/add
+    const path = `/drives/${process.env.EXCEL_DRIVE_ID}/items/${process.env.EXCEL_ITEM_ID}/workbook/tables/${process.env.EXCEL_TABLE}/rows/add`;
+
+    await graphPost(path, {
+      values: rows
+    });
+
+    return res.status(200).json({ ok: true, added: rows.length });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+}
+```
+
+> Se preferir usar `worksheet/range` em vez de Tabela, troque pela rota: `/workbook/worksheets/{name}/range(address='A1')` e escreva a partir da última linha. A Tabela é mais simples e segura.
+
+---
+
+## 7) `/pages/api/data.js` – Lê a Tabela do Excel para o frontend
+
+```js
+// /pages/api/data.js
+import { graphGet } from "@/lib/graph";
+
+export default async function handler(req, res) {
+  try {
+    const path = `/drives/${process.env.EXCEL_DRIVE_ID}/items/${process.env.EXCEL_ITEM_ID}/workbook/tables/${process.env.EXCEL_TABLE}/rows`;
+    const data = await graphGet(path);
+
+    const rows = (data.value || []).map(r => r.values?.[0] || []);
+    // Esperado: [Pedido, Fornecedor, DataEntrega, Observacao, OrigemEmail, RecebidoEm]
+
+    return res.status(200).json({ ok: true, rows });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+}
+```
+
+---
+
+## 8) `/pages/index.jsx` – UI simples com dashboard e botões
+
+```jsx
+// /pages/index.jsx
+import { useEffect, useState } from "react";
+
+export default function Home() {
+  const [rows, setRows] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [q, setQ] = useState("");
+
+  async function load() {
+    setLoading(true);
+    try {
+      const r = await fetch("/api/data").then(r => r.json());
+      if (r.ok) setRows(r.rows);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function syncNow() {
+    setSyncing(true);
+    try {
+      await fetch("/api/sync").then(r => r.json());
+      await load();
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  useEffect(() => { load(); }, []);
+
+  const filtered = rows.filter((r) => {
+    const s = q.toLowerCase();
+    return r.join(" ").toLowerCase().includes(s);
+  });
+
+  const kpis = {
+    total: rows.length,
+    atrasados: rows.filter(r => {
+      const d = r[2];
+      const [dd, mm, yy] = (d || "").split("/");
+      const dt = dd && mm && yy ? new Date(`${yy}-${mm}-${dd}`) : null;
+      return dt && dt < new Date();
+    }).length,
+    fornecedores: new Set(rows.map(r => r[1])).size
+  };
+
+  return (
+    <div style={{ padding: 24, fontFamily: "Inter, system-ui, Arial" }}>
+      <h1 style={{ fontSize: 28, fontWeight: 800 }}>FUP Copiloto – Outlook → Excel</h1>
+      <p style={{ opacity: 0.7, marginBottom: 12 }}>Importa e-mails com assunto <b>FUP PEDIDO</b>, preenche a Tabela do Excel e mostra aqui.</p>
+
+      <div style={{ display: "flex", gap: 12, marginBottom: 16 }}>
+        <button onClick={syncNow} disabled={syncing} style={{ padding: "10px 16px", borderRadius: 10, background: "#111827", color: "white", border: 0 }}>
+          {syncing ? "Sincronizando…" : "Sincronizar agora"}
+        </button>
+        <input placeholder="buscar…" value={q} onChange={e=>setQ(e.target.value)} style={{ padding: 10, borderRadius: 10, border: "1px solid #e5e7eb", flex: 1 }} />
+      </div>
+
+      {/* KPIs */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12, marginBottom: 16 }}>
+        <div style={{ background: "#eef2ff", borderRadius: 12, padding: 16 }}>
+          <div style={{ opacity: 0.7 }}>Pedidos</div>
+          <div style={{ fontSize: 28, fontWeight: 700 }}>{kpis.total}</div>
+        </div>
+        <div style={{ background: "#fee2e2", borderRadius: 12, padding: 16 }}>
+          <div style={{ opacity: 0.7 }}>Atrasados</div>
+          <div style={{ fontSize: 28, fontWeight: 700 }}>{kpis.atrasados}</div>
+        </div>
+        <div style={{ background: "#ecfeff", borderRadius: 12, padding: 16 }}>
+          <div style={{ opacity: 0.7 }}>Fornecedores</div>
+          <div style={{ fontSize: 28, fontWeight: 700 }}>{kpis.fornecedores}</div>
+        </div>
+      </div>
+
+      {/* Tabela */}
+      <div style={{ overflowX: "auto", background: "white", borderRadius: 12, border: "1px solid #e5e7eb" }}>
+        <table style={{ width: "100%", borderCollapse: "separate", borderSpacing: 0 }}>
+          <thead style={{ background: "#f3f4f6" }}>
+            <tr>
+              {['Pedido','Fornecedor','DataEntrega','Observacao','OrigemEmail','RecebidoEm'].map(h => (
+                <th key={h} style={{ textAlign: 'left', padding: 12, fontWeight: 600 }}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {loading ? (
+              <tr><td colSpan={6} style={{ padding: 16 }}>Carregando…</td></tr>
+            ) : filtered.length === 0 ? (
+              <tr><td colSpan={6} style={{ padding: 16 }}>Sem registros.</td></tr>
+            ) : filtered.map((r, i) => (
+              <tr key={i} style={{ borderTop: '1px solid #e5e7eb' }}>
+                {r.map((c, j) => (
+                  <td key={j} style={{ padding: 12 }}>{c}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+```
+
+---
+
+## 9) `/styles/globals.css`
+
+```css
+/* estilo mínimo – Next 14 já injeta automaticamente */
+html, body, #__next { height: 100%; }
+body { background: #f8fafc; }
+```
+
+---
+
+## 10) `README.md` – Como rodar e publicar
+
+````md
+# FUP Copiloto – Outlook → Excel (Graph API)
+
+## Requisitos
+- Conta Microsoft 365 com permissões de admin para criar um **App Registration** (Azure AD)
+- Conceder **Application Permissions**: `Mail.Read`, `Files.ReadWrite.All` (ou `Sites.ReadWrite.All` se Excel em SharePoint) + **Admin consent**
+- Criar/obter: `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`
+- Um arquivo **Excel Online** com uma **Tabela** nomeada (ex.: `TabelaFUP`) com colunas:
+  `Pedido | Fornecedor | DataEntrega | Observacao | OrigemEmail | RecebidoEm`
+- Obter `EXCEL_DRIVE_ID` e `EXCEL_ITEM_ID` (via Graph Explorer ou API)
+
+## Desenvolvimento local
+```bash
+npm install
+cp .env.example .env.local   # preencha as variáveis
+npm run dev
+````
+
+Abrir: [http://localhost:3000](http://localhost:3000)
+
+## Deploy no Vercel
+
+1. Suba o código para um repositório GitHub.
+2. No Vercel: **New Project → Import** este repositório.
+3. Em **Settings → Environment Variables**, cadastre todas as variáveis do `.env.example`.
+4. Deploy.
+
+## Uso
+
+* Clique em **Sincronizar agora** para buscar e-mails recentes e anexar na Tabela do Excel.
+* A página atualiza os dados pelo endpoint `/api/data`.
+
+## Observações
+
+* Para usar **\$search** em mensagens, às vezes é necessário definir `ConsistencyLevel: eventual` e `Prefer: outlook.body-content-type="text"`. A rota atual funciona bem para a maioria dos tenants. Se necessário, troque a listagem por `/messages?$filter=startsWith(subject,'FUP PEDIDO')` e paginação.
+* Se o Excel estiver em **SharePoint**, use o `driveId` do site.
+
+```
+
+---
+
+## 11) `public/favicon.ico`
+Coloque qualquer ícone simples.
+
+---
+
+
+
+---
+
+
+
+```
